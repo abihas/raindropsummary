@@ -1,0 +1,350 @@
+{
+  "name": "Raindrop Bookmark Samenvatting naar Obsidian",
+  "nodes": [
+    {
+      "id": "node-01-schedule",
+      "name": "Elke 15 Minuten",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        240,
+        300
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "node-02-synctime",
+      "name": "Laad & Update Sync Tijd",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ============================================================\n// CONFIGURATIE - Pas deze waarden aan voor jouw installatie\n// ============================================================\nconst NEXTCLOUD_BASE_URL = 'https://JOUW_NEXTCLOUD_URL';\nconst NEXTCLOUD_GEBRUIKER = 'JOUW_GEBRUIKERSNAAM';\nconst NEXTCLOUD_VAULT_PAD = '3. Referentie';\n// ============================================================\n\n// Haal opgeslagen sync tijdstip op uit workflow static data\nconst staticData = $getWorkflowStaticData('global');\nconst lastSyncTime = staticData.lastSyncTime\n  || new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();\n\n// Schrijf nieuw tijdstip terug VOOR verwerking (start-of-run strategie)\n// Dit voorkomt dat dezelfde bookmarks tweemaal worden verwerkt bij herhaald falen\nstaticData.lastSyncTime = new Date().toISOString();\n\nreturn [{\n  json: {\n    lastSyncTime,\n    nextcloudBaseUrl: NEXTCLOUD_BASE_URL,\n    nextcloudGebruiker: NEXTCLOUD_GEBRUIKER,\n    nextcloudVaultPad: NEXTCLOUD_VAULT_PAD,\n  }\n}];\n"
+      }
+    },
+    {
+      "id": "node-03-raindrop",
+      "name": "Raindrop API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        680,
+        300
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.raindrop.io/rest/v1/raindrops/0",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "search",
+              "value": "#privé"
+            },
+            {
+              "name": "sort",
+              "value": "-created"
+            },
+            {
+              "name": "perpage",
+              "value": "50"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "raindrop-credential-id",
+          "name": "Raindrop API Token"
+        }
+      }
+    },
+    {
+      "id": "node-04-filter",
+      "name": "Filter & Splits",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Haal de lastSyncTime op van de configuratie node\nconst lastSyncTime = $('Laad & Update Sync Tijd').first().json.lastSyncTime;\nconst cutoff = new Date(lastSyncTime).getTime();\n\n// Raindrop API retourneert bookmarks in het 'items' veld\nconst response = $input.first().json;\nconst allBookmarks = response.items || [];\n\n// Filter: alleen bookmarks aangemaakt na lastSyncTime\nconst newBookmarks = allBookmarks.filter(function(bookmark) {\n  const createdAt = new Date(bookmark.created).getTime();\n  return createdAt > cutoff;\n});\n\nif (newBookmarks.length === 0) {\n  // Geen nieuwe items - volgende nodes worden overgeslagen\n  return [];\n}\n\n// Retourneer elk bookmark als apart item (fan-out naar volgende nodes)\nreturn newBookmarks.map(function(bookmark) {\n  return {\n    json: {\n      id: bookmark._id,\n      link: bookmark.link || '',\n      title: bookmark.title || 'Naamloos',\n      excerpt: bookmark.excerpt || '',\n      note: bookmark.note || '',\n      tags: bookmark.tags || [],\n      created: bookmark.created,\n    }\n  };\n});\n"
+      }
+    },
+    {
+      "id": "node-05-fetchurl",
+      "name": "Haal Pagina Op",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1120,
+        300
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.link }}",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "fullResponse": false,
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "continueOnFail": true
+    },
+    {
+      "id": "node-06-extract",
+      "name": "Extraheer Tekst & Bouw Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1340,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Haal de originele bookmark data op van de fan-out node\nconst bookmark = $('Filter & Splits').item.json;\n\n// Haal de HTML op van de pagina (kan leeg zijn bij fout of timeout)\nconst rawHtml = $input.item.json.data || $input.item.json.body || '';\n\n// Verwijder een blok HTML-tag inclusief zijn inhoud\nfunction removeBlockTag(html, tagName) {\n  let result = '';\n  let i = 0;\n  const openTag = '<' + tagName;\n  const closeTag = '</' + tagName + '>';\n  while (i < html.length) {\n    const startIdx = html.toLowerCase().indexOf(openTag, i);\n    if (startIdx === -1) {\n      result += html.substring(i);\n      break;\n    }\n    result += html.substring(i, startIdx);\n    const endIdx = html.toLowerCase().indexOf(closeTag, startIdx);\n    if (endIdx === -1) {\n      i = startIdx + openTag.length;\n      continue;\n    }\n    i = endIdx + closeTag.length;\n  }\n  return result;\n}\n\n// Verwijder alle HTML-tags via karakter-voor-karakter parsing\nfunction stripAllTags(html) {\n  let result = '';\n  let inTag = false;\n  for (let i = 0; i < html.length; i++) {\n    const c = html[i];\n    if (c === '<') {\n      inTag = true;\n      result += ' ';\n    } else if (c === '>' && inTag) {\n      inTag = false;\n    } else if (!inTag) {\n      result += c;\n    }\n  }\n  return result;\n}\n\nlet pageContent = '';\nif (rawHtml && rawHtml.length > 100) {\n  // Verwijder blok-tags met hun inhoud\n  let html = rawHtml;\n  const blockTags = ['script', 'style', 'nav', 'footer', 'header', 'aside'];\n  for (let b = 0; b < blockTags.length; b++) {\n    html = removeBlockTag(html, blockTags[b]);\n  }\n\n  // Verwijder resterende tags\n  let text = stripAllTags(html);\n\n  // Decodeer veelgebruikte HTML entities\n  text = text\n    .replace(/&nbsp;/gi, ' ')\n    .replace(/&amp;/gi, '&')\n    .replace(/&lt;/gi, '<')\n    .replace(/&gt;/gi, '>')\n    .replace(/&quot;/gi, '\"')\n    .replace(/&#39;/gi, \"'\");\n\n  // Normaliseer witruimte en beperk lengte voor AI\n  pageContent = text.replace(/[ \\t\\r\\n]+/g, ' ').trim().substring(0, 4000);\n}\n\n// Valt terug op Raindrop excerpt als pagina niet geladen kon worden\nif (!pageContent || pageContent.length < 50) {\n  pageContent = bookmark.excerpt || 'Geen inhoud beschikbaar voor deze URL.';\n}\n\nconst tagsList = (bookmark.tags || []).join(', ') || 'geen';\nconst userNote = bookmark.note || 'geen';\n\n// Bouw de Claude API request body met de samenvatting-prompt\nconst claudePrompt = 'Je bent een kennismanagement-assistent die webpagina\\'s samenvat voor een persoonlijke Obsidian kennisbank.\\n\\n'\n  + 'Analyseer de volgende webpagina en geef een gestructureerde samenvatting in het NEDERLANDS.\\n\\n'\n  + 'Titel: ' + (bookmark.title || 'Onbekend') + '\\n'\n  + 'URL: ' + (bookmark.link || '') + '\\n'\n  + 'Tags: ' + tagsList + '\\n'\n  + 'Gebruikersnotitie: ' + userNote + '\\n\\n'\n  + 'Inhoud van de pagina:\\n' + pageContent + '\\n\\n'\n  + 'Geef UITSLUITEND geldig JSON terug (geen markdown code fences, geen extra tekst):\\n'\n  + '{\\n'\n  + '  \"samenvatting\": \"Samenvatting in 2-4 zinnen in het Nederlands\",\\n'\n  + '  \"kernpunten\": [\"kernpunt 1\", \"kernpunt 2\", \"kernpunt 3\"],\\n'\n  + '  \"onderwerp\": \"Kies het meest passende: Technologie, Wetenschap, Business, Gezondheid, Cultuur, Financien, Onderwijs, Politiek, Overig - of een nieuw relevant onderwerp (max 2 woorden)\",\\n'\n  + '  \"sleutelwoorden\": [\"woord1\", \"woord2\", \"woord3\"]\\n'\n  + '}';\n\nconst claudeRequestBody = JSON.stringify({\n  model: 'claude-haiku-4-5-20251001',\n  max_tokens: 1024,\n  messages: [\n    { role: 'user', content: claudePrompt }\n  ]\n});\n\nreturn [{\n  json: {\n    id: bookmark.id,\n    link: bookmark.link,\n    title: bookmark.title,\n    excerpt: bookmark.excerpt,\n    note: bookmark.note,\n    tags: bookmark.tags,\n    created: bookmark.created,\n    pageContent,\n    claudeRequestBody,\n  }\n}];\n"
+      }
+    },
+    {
+      "id": "node-07-claude",
+      "name": "Claude Samenvatting",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1560,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.claudeRequestBody }}",
+        "options": {}
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "anthropic-credential-id",
+          "name": "Anthropic API Key"
+        }
+      }
+    },
+    {
+      "id": "node-08-format",
+      "name": "Verwerk & Formatteer",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1780,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Haal de Claude API response op\nconst claudeResponse = $input.item.json;\nconst bookmark = $('Filter & Splits').item.json;\nconst config = $('Laad & Update Sync Tijd').first().json;\n\n// Extraheer de tekst uit het Claude antwoord\nconst contentArr = claudeResponse.content;\nconst responseText = (contentArr && contentArr[0] && contentArr[0].text) ? contentArr[0].text : '';\n\n// Parse het JSON antwoord van Claude\nlet aiData = {};\ntry {\n  let jsonStr = responseText.trim();\n  // Strip eventuele markdown code fences\n  if (jsonStr.indexOf('```') !== -1) {\n    jsonStr = jsonStr.replace(/^```json\\s*/i, '').replace(/^```\\s*/i, '').replace(/```\\s*$/i, '').trim();\n  }\n  aiData = JSON.parse(jsonStr);\n} catch (e) {\n  aiData = {\n    samenvatting: responseText.substring(0, 500) || 'Samenvatting niet beschikbaar.',\n    kernpunten: [],\n    onderwerp: 'Algemeen',\n    sleutelwoorden: []\n  };\n}\n\n// Sanitize voor mapnaam: verwijder ongeldige bestandssysteemtekens\nfunction sanitizeFolder(str) {\n  return (str || 'Algemeen')\n    .replace(/[<>:\"\\\\/|?*\\n\\r]/g, '')\n    .replace(/[ \\t]+/g, ' ')\n    .trim()\n    .substring(0, 50) || 'Algemeen';\n}\n\n// Sanitize voor bestandsnaam\nfunction sanitizeFilename(str) {\n  return (str || 'naamloos')\n    .replace(/[<>:\"\\\\/|?*\\n\\r]/g, '')\n    .replace(/[ \\t]+/g, ' ')\n    .trim()\n    .substring(0, 80) || 'naamloos';\n}\n\nconst onderwerp = sanitizeFolder(aiData.onderwerp);\nconst filename = sanitizeFilename(bookmark.title);\nconst datum = new Date(bookmark.created || Date.now()).toISOString().substring(0, 10);\n\n// Bouw YAML tags lijst\nconst raindropTags = bookmark.tags || [];\nconst tagsYaml = raindropTags.length > 0\n  ? raindropTags.map(function(t) { return '  - ' + t; }).join('\\n')\n  : '  - prive';\n\n// Bouw YAML sleutelwoorden lijst\nconst sleutelwoorden = aiData.sleutelwoorden || [];\nconst sleutelwoordenYaml = sleutelwoorden.length > 0\n  ? sleutelwoorden.map(function(s) { return '  - ' + s; }).join('\\n')\n  : '  - algemeen';\n\n// Bouw kernpunten lijst\nconst kernpunten = aiData.kernpunten || [];\nconst kernpuntenMd = kernpunten.length > 0\n  ? kernpunten.map(function(p) { return '- ' + p; }).join('\\n')\n  : '- Geen kernpunten geextraheerd.';\n\n// Veilige title voor YAML (dubbele aanhalingstekens escapen)\nconst safeTitle = (bookmark.title || 'Naamloos').replace(/\"/g, '\\\\\"');\nconst safeSamenvatting = aiData.samenvatting || 'Geen samenvatting beschikbaar.';\n\n// Bouw het volledige Obsidian markdown document\nconst markdownParts = [\n  '---',\n  'title: \"' + safeTitle + '\"',\n  'url: \"' + (bookmark.link || '') + '\"',\n  'datum: \"' + datum + '\"',\n  'bron: raindrop',\n  'raindrop_id: ' + (bookmark.id || ''),\n  'tags:',\n  tagsYaml,\n  'onderwerp: \"[[' + onderwerp + ']]\"',\n  'sleutelwoorden:',\n  sleutelwoordenYaml,\n  '---',\n  '',\n  '# ' + (bookmark.title || 'Naamloos'),\n  '',\n  '## Samenvatting',\n  '',\n  safeSamenvatting,\n  '',\n  '## Kernpunten',\n  '',\n  kernpuntenMd,\n  '',\n  '## Bron',\n  '',\n  '- [' + (bookmark.title || bookmark.link || '#') + '](' + (bookmark.link || '#') + ')',\n];\nconst markdownContent = markdownParts.join('\\n');\n\n// Bouw Nextcloud WebDAV URLs\nconst baseUrl = config.nextcloudBaseUrl + '/remote.php/dav/files/' + config.nextcloudGebruiker;\nconst vaultPad = config.nextcloudVaultPad;\nconst folderUrl = baseUrl + '/' + vaultPad + '/' + onderwerp + '/';\nconst fileUrl = baseUrl + '/' + vaultPad + '/' + onderwerp + '/' + filename + '.md';\n\nreturn [{\n  json: {\n    markdownContent,\n    onderwerp,\n    filename,\n    datum,\n    folderUrl,\n    fileUrl,\n    id: bookmark.id,\n    title: bookmark.title,\n    link: bookmark.link,\n  }\n}];\n"
+      }
+    },
+    {
+      "id": "node-09-mkcol",
+      "name": "Maak Map Aan",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2000,
+        300
+      ],
+      "parameters": {
+        "method": "MKCOL",
+        "url": "={{ $json.folderUrl }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "options": {}
+      },
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "nextcloud-credential-id",
+          "name": "Nextcloud"
+        }
+      },
+      "continueOnFail": true
+    },
+    {
+      "id": "node-10-put",
+      "name": "Sla Op in Nextcloud",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2220,
+        300
+      ],
+      "parameters": {
+        "method": "PUT",
+        "url": "={{ $json.fileUrl }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "text/markdown; charset=utf-8"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "text/markdown",
+        "body": "={{ $json.markdownContent }}",
+        "options": {}
+      },
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "nextcloud-credential-id",
+          "name": "Nextcloud"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Elke 15 Minuten": {
+      "main": [
+        [
+          {
+            "node": "Laad & Update Sync Tijd",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Laad & Update Sync Tijd": {
+      "main": [
+        [
+          {
+            "node": "Raindrop API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Raindrop API": {
+      "main": [
+        [
+          {
+            "node": "Filter & Splits",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter & Splits": {
+      "main": [
+        [
+          {
+            "node": "Haal Pagina Op",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Haal Pagina Op": {
+      "main": [
+        [
+          {
+            "node": "Extraheer Tekst & Bouw Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extraheer Tekst & Bouw Prompt": {
+      "main": [
+        [
+          {
+            "node": "Claude Samenvatting",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claude Samenvatting": {
+      "main": [
+        [
+          {
+            "node": "Verwerk & Formatteer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verwerk & Formatteer": {
+      "main": [
+        [
+          {
+            "node": "Maak Map Aan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Maak Map Aan": {
+      "main": [
+        [
+          {
+            "node": "Sla Op in Nextcloud",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "instanceId": "raindrop-obsidian-summary-flow"
+  }
+}
